@@ -5,13 +5,14 @@ import com.formdev.flatlaf.extras.FlatAnimatedLafChange;
 import com.formdev.flatlaf.util.SystemFileChooser;
 
 import javax.swing.*;
+import javax.swing.text.*;
 import javax.swing.tree.*;
 import java.awt.*;
 import java.awt.datatransfer.DataFlavor;
+import java.awt.datatransfer.StringSelection;
 import java.awt.dnd.*;
 import java.awt.event.*;
 import java.io.File;
-import java.util.Enumeration;
 import java.util.List;
 import java.util.Map;
 import java.util.prefs.Preferences;
@@ -20,35 +21,33 @@ import java.util.prefs.Preferences;
  * The single application window.
  *
  * Layout (BorderLayout):
+ *   NORTH  — topBar (history + theme) + xpathBar (XPath of selected node)
  *   CENTER — JSplitPane (horizontal)
  *     LEFT  — JScrollPane wrapping JTree (XML structure)
- *     RIGHT — JScrollPane wrapping JTextArea (node detail)
- *
- * Drag-and-drop is registered on both panels so the entire window
- * surface acts as a drop target for .xml files.
+ *     RIGHT — JScrollPane wrapping JTextPane (syntax-highlighted subtree XML)
  */
 public class MainWindow extends JFrame {
 
-    private static final int DEFAULT_WIDTH  = 1100;
-    private static final int DEFAULT_HEIGHT = 700;
-    // Divider at ~40% of default width
+    private static final int DEFAULT_WIDTH   = 1100;
+    private static final int DEFAULT_HEIGHT  = 700;
     private static final int DEFAULT_DIVIDER = 440;
 
     private final Preferences prefs;
     private final XmlParser   xmlParser;
 
-    private final JTree      xmlTree;
-    private final JTextArea  detailArea;
-    private final JSplitPane splitPane;
+    private final JTree       xmlTree;
+    private final JTextPane   detailPane;
+    private final JSplitPane  splitPane;
     private final JScrollPane treeScrollPane;
     private final JScrollPane detailScrollPane;
     private final JComboBox<String> historyCombo;
     private final JComboBox<String> themeCombo;
+    private final JTextField  xpathField;
 
     private static final String[] THEME_NAMES =
             { "Dracula", "Flat Dark", "Darcula", "IntelliJ", "Flat Light" };
 
-    /** Guard flag — prevents the history action listener from re-firing while we update the combo. */
+    /** Guard flag — prevents history/theme listeners from re-firing during combo updates. */
     private boolean updatingHistory = false;
 
     /** Currently loaded file (may be null). */
@@ -60,18 +59,22 @@ public class MainWindow extends JFrame {
         this.xmlParser = new XmlParser();
 
         // ------------------------------------------------------------------ //
-        // Detail area (right panel) — must be initialized before the tree
-        // selection listener, which references detailArea
+        // XPath field — initialized first because the tree selection listener
+        // references it via a lambda capture before xpathField's full setup block.
         // ------------------------------------------------------------------ //
-        detailArea = new JTextArea();
-        detailArea.setEditable(false);
-        detailArea.setBackground(Color.decode(App.COLOR_BG));
-        detailArea.setForeground(Color.decode(App.COLOR_FG));
-        detailArea.setCaretColor(Color.decode(App.COLOR_FG));
-        detailArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 13));
-        detailArea.setBorder(BorderFactory.createEmptyBorder(8, 12, 8, 12));
-        detailArea.setLineWrap(true);
-        detailArea.setWrapStyleWord(true);
+        xpathField = new JTextField();
+
+        // ------------------------------------------------------------------ //
+        // Detail pane (right panel) — syntax-highlighted XML of selected node
+        // Must be initialized before the tree selection listener.
+        // ------------------------------------------------------------------ //
+        detailPane = new JTextPane();
+        detailPane.setEditable(false);
+        detailPane.setBackground(Color.decode(App.COLOR_BG));
+        detailPane.setForeground(Color.decode(App.COLOR_FG));
+        detailPane.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 13));
+        detailPane.setBorder(BorderFactory.createEmptyBorder(8, 12, 8, 12));
+        initDetailStyles();
 
         // ------------------------------------------------------------------ //
         // XML tree (left panel)
@@ -82,22 +85,19 @@ public class MainWindow extends JFrame {
         xmlTree.setShowsRootHandles(true);
         xmlTree.setBackground(Color.decode(App.COLOR_BG));
         xmlTree.setForeground(Color.decode(App.COLOR_FG));
-        // Remove default row highlight border on focus — Dracula handles it
         xmlTree.setFocusable(true);
 
-        // Show node details on selection change
+        // On selection: render subtree XML + update XPath bar
         xmlTree.addTreeSelectionListener(e -> {
             DefaultMutableTreeNode node =
                     (DefaultMutableTreeNode) xmlTree.getLastSelectedPathComponent();
             if (node == null) {
-                detailArea.setText("");
+                clearDetailPane();
+                xpathField.setText("");
                 return;
             }
-            Object userObj = node.getUserObject();
-            if (userObj instanceof XmlParser.NodeInfo info) {
-                detailArea.setText(buildDetailText(info));
-                detailArea.setCaretPosition(0);
-            }
+            renderSubtreeXml(node);
+            xpathField.setText(computeXPath(xmlTree.getSelectionPath()));
         });
 
         treeScrollPane = new JScrollPane(xmlTree);
@@ -106,7 +106,7 @@ public class MainWindow extends JFrame {
         treeScrollPane.setBackground(Color.decode(App.COLOR_BG));
         treeScrollPane.getVerticalScrollBar().setUnitIncrement(16);
 
-        detailScrollPane = new JScrollPane(detailArea);
+        detailScrollPane = new JScrollPane(detailPane);
         detailScrollPane.setBorder(BorderFactory.createEmptyBorder());
         detailScrollPane.getViewport().setBackground(Color.decode(App.COLOR_BG));
         detailScrollPane.setBackground(Color.decode(App.COLOR_BG));
@@ -119,19 +119,17 @@ public class MainWindow extends JFrame {
         splitPane.setDividerLocation(DEFAULT_DIVIDER);
         splitPane.setBackground(Color.decode(App.COLOR_BG));
         splitPane.setBorder(BorderFactory.createEmptyBorder());
-        // Make the divider itself dark
         splitPane.setUI(new javax.swing.plaf.basic.BasicSplitPaneUI() {
             @Override
             public javax.swing.plaf.basic.BasicSplitPaneDivider createDefaultDivider() {
-                javax.swing.plaf.basic.BasicSplitPaneDivider divider =
-                        super.createDefaultDivider();
-                divider.setBackground(Color.decode(App.COLOR_CURRENT));
-                return divider;
+                javax.swing.plaf.basic.BasicSplitPaneDivider d = super.createDefaultDivider();
+                d.setBackground(Color.decode(App.COLOR_CURRENT));
+                return d;
             }
         });
 
         // ------------------------------------------------------------------ //
-        // History combo (recent files dropdown)
+        // History combo
         // ------------------------------------------------------------------ //
         historyCombo = new JComboBox<>();
         historyCombo.setBackground(Color.decode(App.COLOR_CURRENT));
@@ -169,7 +167,7 @@ public class MainWindow extends JFrame {
                 JOptionPane.showMessageDialog(this,
                         "File no longer exists:\n" + path,
                         "File Not Found", JOptionPane.WARNING_MESSAGE);
-                saveToHistory(null); // rebuild list without the missing file
+                saveToHistory(null);
             }
         });
 
@@ -182,7 +180,6 @@ public class MainWindow extends JFrame {
         // ------------------------------------------------------------------ //
         themeCombo = new JComboBox<>(THEME_NAMES);
         themeCombo.setMaximumSize(new Dimension(130, 28));
-
         themeCombo.addActionListener(e -> {
             if (updatingHistory) return;
             String name = (String) themeCombo.getSelectedItem();
@@ -199,8 +196,8 @@ public class MainWindow extends JFrame {
 
         JPanel themePanel = new JPanel(new BorderLayout(4, 0));
         themePanel.setOpaque(false);
-        themePanel.add(themeLabel,  BorderLayout.WEST);
-        themePanel.add(themeCombo,  BorderLayout.CENTER);
+        themePanel.add(themeLabel, BorderLayout.WEST);
+        themePanel.add(themeCombo, BorderLayout.CENTER);
 
         JPanel topBar = new JPanel(new BorderLayout(6, 0));
         topBar.setBackground(Color.decode(App.COLOR_CURRENT));
@@ -210,12 +207,49 @@ public class MainWindow extends JFrame {
         topBar.add(themePanel,   BorderLayout.EAST);
 
         // ------------------------------------------------------------------ //
+        // XPath bar
+        // ------------------------------------------------------------------ //
+        xpathField.setEditable(false);
+        xpathField.setBackground(Color.decode(App.COLOR_BG));
+        xpathField.setForeground(Color.decode(App.COLOR_CYAN));
+        xpathField.setCaretColor(Color.decode(App.COLOR_CYAN));
+        xpathField.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+        xpathField.setBorder(BorderFactory.createEmptyBorder(2, 6, 2, 6));
+
+        JButton copyBtn = new JButton("Copy");
+        copyBtn.setFocusable(false);
+        copyBtn.setToolTipText("Copy XPath to clipboard");
+        copyBtn.addActionListener(e -> {
+            String text = xpathField.getText();
+            if (!text.isEmpty()) {
+                Toolkit.getDefaultToolkit().getSystemClipboard()
+                       .setContents(new StringSelection(text), null);
+            }
+        });
+
+        JLabel xpathLabel = new JLabel(" XPath: ");
+        xpathLabel.setForeground(Color.decode(App.COLOR_COMMENT));
+        xpathLabel.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 11));
+
+        JPanel xpathBar = new JPanel(new BorderLayout(4, 0));
+        xpathBar.setBackground(Color.decode(App.COLOR_BG));
+        xpathBar.setBorder(BorderFactory.createMatteBorder(0, 0, 1, 0,
+                Color.decode(App.COLOR_CURRENT)));
+        xpathBar.add(xpathLabel, BorderLayout.WEST);
+        xpathBar.add(xpathField, BorderLayout.CENTER);
+        xpathBar.add(copyBtn,    BorderLayout.EAST);
+
+        // ------------------------------------------------------------------ //
         // Root panel
         // ------------------------------------------------------------------ //
+        JPanel northSection = new JPanel(new BorderLayout());
+        northSection.add(topBar,   BorderLayout.NORTH);
+        northSection.add(xpathBar, BorderLayout.SOUTH);
+
         JPanel root = new JPanel(new BorderLayout());
         root.setBackground(Color.decode(App.COLOR_BG));
-        root.add(topBar,    BorderLayout.NORTH);
-        root.add(splitPane, BorderLayout.CENTER);
+        root.add(northSection, BorderLayout.NORTH);
+        root.add(splitPane,    BorderLayout.CENTER);
         setContentPane(root);
 
         // ------------------------------------------------------------------ //
@@ -233,7 +267,6 @@ public class MainWindow extends JFrame {
 
         restorePreferences();
 
-        // Reflect saved theme in the combo without triggering the action listener
         updatingHistory = true;
         themeCombo.setSelectedItem(prefs.get(App.PREF_THEME, "Dracula"));
         updatingHistory = false;
@@ -248,10 +281,6 @@ public class MainWindow extends JFrame {
     // Public API
     // ======================================================================= //
 
-    /**
-     * Parses and displays the given XML file.
-     * Safe to call from any thread — marshals to the EDT internally.
-     */
     public void openFile(File file) {
         final File absFile = file.getAbsoluteFile();
         if (!absFile.isFile()) return;
@@ -263,69 +292,158 @@ public class MainWindow extends JFrame {
                 currentFile = absFile;
 
                 xmlTree.setModel(model);
-
-                // Expand the root so its direct children are immediately visible
                 xmlTree.expandRow(0);
-
-                // Clear and seed the detail area with root element info
-                DefaultMutableTreeNode rootNode =
-                        (DefaultMutableTreeNode) model.getRoot();
-                if (rootNode != null && rootNode.getUserObject() instanceof XmlParser.NodeInfo info) {
-                    detailArea.setText(buildDetailText(info));
-                    detailArea.setCaretPosition(0);
-                }
-
-                // Select the root node
-                xmlTree.setSelectionRow(0);
+                xmlTree.setSelectionRow(0); // fires selection listener → renders detail + xpath
 
                 setTitle(absFile.getName() + " \u2014 " + App.APP_TITLE);
                 saveToHistory(absFile);
 
             } catch (Exception ex) {
-                JOptionPane.showMessageDialog(
-                        this,
+                JOptionPane.showMessageDialog(this,
                         "Could not parse XML file:\n" + ex.getMessage(),
-                        "Parse Error",
-                        JOptionPane.ERROR_MESSAGE
-                );
+                        "Parse Error", JOptionPane.ERROR_MESSAGE);
             }
         });
     }
 
     // ======================================================================= //
-    // Detail text builder
+    // Syntax-highlighted subtree renderer
+    // ======================================================================= //
+
+    /** Creates named styles on the detail pane's StyledDocument. */
+    private void initDetailStyles() {
+        StyledDocument doc = detailPane.getStyledDocument();
+        addStyle(doc, "normal",  App.COLOR_FG,      false);
+        addStyle(doc, "bracket", App.COLOR_COMMENT, false);
+        addStyle(doc, "tag",     App.COLOR_CYAN,    false);
+        addStyle(doc, "attrName",App.COLOR_GREEN,   false);
+        addStyle(doc, "attrVal", App.COLOR_YELLOW,  false);
+        addStyle(doc, "comment", App.COLOR_COMMENT, true);
+        addStyle(doc, "cdata",   App.COLOR_FG,      false);
+    }
+
+    private void addStyle(StyledDocument doc, String name, String hex, boolean italic) {
+        Style s = doc.addStyle(name, null);
+        StyleConstants.setForeground(s, Color.decode(hex));
+        StyleConstants.setFontFamily(s, Font.MONOSPACED);
+        StyleConstants.setFontSize(s, 13);
+        StyleConstants.setItalic(s, italic);
+    }
+
+    /** Clears the detail pane. */
+    private void clearDetailPane() {
+        try {
+            detailPane.getStyledDocument().remove(0, detailPane.getStyledDocument().getLength());
+        } catch (BadLocationException ignored) {}
+    }
+
+    /** Renders the full subtree of {@code treeNode} as syntax-highlighted XML. */
+    private void renderSubtreeXml(DefaultMutableTreeNode treeNode) {
+        StyledDocument doc = detailPane.getStyledDocument();
+        try {
+            doc.remove(0, doc.getLength());
+            appendNode(doc, treeNode, 0);
+            detailPane.setCaretPosition(0);
+        } catch (BadLocationException ignored) {}
+    }
+
+    private void appendNode(StyledDocument doc, DefaultMutableTreeNode node, int indent)
+            throws BadLocationException {
+        if (!(node.getUserObject() instanceof XmlParser.NodeInfo info)) return;
+        String pad = "  ".repeat(indent);
+
+        switch (info.type) {
+            case ELEMENT -> {
+                ins(doc, pad, "normal");
+                ins(doc, "<", "bracket");
+                ins(doc, info.tagName, "tag");
+                for (Map.Entry<String, String> attr : info.attributes.entrySet()) {
+                    ins(doc, " ", "normal");
+                    ins(doc, attr.getKey(), "attrName");
+                    ins(doc, "=", "normal");
+                    ins(doc, "\"" + attr.getValue() + "\"", "attrVal");
+                }
+                if (node.isLeaf()) {
+                    ins(doc, "/>", "bracket");
+                    ins(doc, "\n", "normal");
+                } else {
+                    ins(doc, ">", "bracket");
+                    ins(doc, "\n", "normal");
+                    for (int i = 0; i < node.getChildCount(); i++) {
+                        appendNode(doc, (DefaultMutableTreeNode) node.getChildAt(i), indent + 1);
+                    }
+                    ins(doc, pad, "normal");
+                    ins(doc, "</", "bracket");
+                    ins(doc, info.tagName, "tag");
+                    ins(doc, ">", "bracket");
+                    ins(doc, "\n", "normal");
+                }
+            }
+            case TEXT -> ins(doc, pad + info.textContent + "\n", "normal");
+            case COMMENT -> ins(doc, pad + "<!-- " + info.textContent + " -->\n", "comment");
+            case CDATA -> ins(doc, pad + "<![CDATA[" + info.textContent + "]]>\n", "cdata");
+        }
+    }
+
+    private void ins(StyledDocument doc, String text, String style) throws BadLocationException {
+        doc.insertString(doc.getLength(), text, doc.getStyle(style));
+    }
+
+    // ======================================================================= //
+    // XPath computation
     // ======================================================================= //
 
     /**
-     * Formats a NodeInfo into a human-readable string for the detail panel.
+     * Computes the XPath for the given tree selection path.
+     * Handles sibling disambiguation with positional predicates (e.g. {@code [2]}).
      */
-    private String buildDetailText(XmlParser.NodeInfo info) {
-        return switch (info.type) {
-            case ELEMENT -> {
-                StringBuilder sb = new StringBuilder();
-                sb.append("<").append(info.tagName).append(">\n");
-                if (!info.attributes.isEmpty()) {
-                    sb.append("\nAttributes:\n");
-                    for (Map.Entry<String, String> entry : info.attributes.entrySet()) {
-                        sb.append("  ").append(entry.getKey())
-                          .append(" = ").append(entry.getValue()).append("\n");
-                    }
-                } else {
-                    sb.append("\n(no attributes)");
-                }
-                yield sb.toString();
+    private String computeXPath(TreePath path) {
+        if (path == null) return "";
+        StringBuilder sb = new StringBuilder();
+
+        for (Object obj : path.getPath()) {
+            if (!(obj instanceof DefaultMutableTreeNode node)) continue;
+            if (!(node.getUserObject() instanceof XmlParser.NodeInfo info)) continue;
+            if (info.type != XmlParser.NodeType.ELEMENT) continue;
+
+            DefaultMutableTreeNode parent = (DefaultMutableTreeNode) node.getParent();
+            if (parent == null) {
+                sb.append("/").append(info.tagName);
+                continue;
             }
-            case TEXT    -> info.textContent;
-            case COMMENT -> info.textContent;
-            case CDATA   -> info.textContent;
-        };
+            // Count siblings with the same tag name to decide if [n] is needed
+            int position = 0, total = 0;
+            for (int i = 0; i < parent.getChildCount(); i++) {
+                DefaultMutableTreeNode sib = (DefaultMutableTreeNode) parent.getChildAt(i);
+                if (sib.getUserObject() instanceof XmlParser.NodeInfo sibInfo
+                        && sibInfo.type == XmlParser.NodeType.ELEMENT
+                        && sibInfo.tagName.equals(info.tagName)) {
+                    total++;
+                    if (sib == node) position = total;
+                }
+            }
+            sb.append("/").append(info.tagName);
+            if (total > 1) sb.append("[").append(position).append("]");
+        }
+
+        // Append axis suffix for non-element leaf selections
+        Object last = path.getLastPathComponent();
+        if (last instanceof DefaultMutableTreeNode lastNode
+                && lastNode.getUserObject() instanceof XmlParser.NodeInfo lastInfo
+                && lastInfo.type != XmlParser.NodeType.ELEMENT) {
+            sb.append(switch (lastInfo.type) {
+                case COMMENT -> "/comment()";
+                default      -> "/text()";
+            });
+        }
+
+        return sb.isEmpty() ? "/" : sb.toString();
     }
 
     // ======================================================================= //
     // History — recent files
     // ======================================================================= //
 
-    /** Reads saved history from Preferences and populates the combo. */
     private void loadHistory() {
         updatingHistory = true;
         try {
@@ -333,24 +451,17 @@ public class MainWindow extends JFrame {
             historyCombo.addItem("\u2014 Recent Files \u2014");
             int count = prefs.getInt(App.PREF_HISTORY_COUNT, 0);
             for (int i = 0; i < count; i++) {
-                String path = prefs.get(App.PREF_HISTORY_PREFIX + i, null);
-                if (path != null && new File(path).exists()) {
-                    historyCombo.addItem(path);
-                }
+                String p = prefs.get(App.PREF_HISTORY_PREFIX + i, null);
+                if (p != null && new File(p).exists()) historyCombo.addItem(p);
             }
         } finally {
             updatingHistory = false;
         }
     }
 
-    /**
-     * Adds {@code file} to the front of the recent-files list (or {@code null} to
-     * just prune stale entries), persists to Preferences, and refreshes the combo.
-     */
     private void saveToHistory(File file) {
         java.util.List<String> list = new java.util.ArrayList<>();
         if (file != null) list.add(file.getAbsolutePath());
-
         int count = prefs.getInt(App.PREF_HISTORY_COUNT, 0);
         for (int i = 0; i < count && list.size() < App.HISTORY_MAX; i++) {
             String p = prefs.get(App.PREF_HISTORY_PREFIX + i, null);
@@ -359,13 +470,9 @@ public class MainWindow extends JFrame {
                 list.add(p);
             }
         }
-
         prefs.putInt(App.PREF_HISTORY_COUNT, list.size());
-        for (int i = 0; i < list.size(); i++) {
-            prefs.put(App.PREF_HISTORY_PREFIX + i, list.get(i));
-        }
+        for (int i = 0; i < list.size(); i++) prefs.put(App.PREF_HISTORY_PREFIX + i, list.get(i));
         try { prefs.flush(); } catch (Exception ignored) {}
-
         loadHistory();
         updatingHistory = true;
         historyCombo.setSelectedIndex(0);
@@ -377,13 +484,12 @@ public class MainWindow extends JFrame {
     // ======================================================================= //
 
     private void showPlaceholder() {
-        // Show an empty tree and a prompt in the detail area
         xmlTree.setModel(new DefaultTreeModel(null));
-        detailArea.setText("");
+        clearDetailPane();
+        xpathField.setText("");
         setTitle(App.APP_TITLE);
         currentFile = null;
 
-        // Draw a centred label in the tree scroll pane viewport
         JLabel label = new JLabel("Drop an XML file here");
         label.setForeground(Color.decode(App.COLOR_COMMENT));
         label.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 16));
@@ -393,10 +499,6 @@ public class MainWindow extends JFrame {
         treeScrollPane.getViewport().setBackground(Color.decode(App.COLOR_BG));
     }
 
-    /**
-     * Restores the tree scroll pane's viewport to the actual JTree
-     * (called after the first successful file load, if the placeholder is showing).
-     */
     private void ensureTreeViewportHasTree() {
         if (treeScrollPane.getViewport().getView() != xmlTree) {
             treeScrollPane.setViewportView(xmlTree);
@@ -410,24 +512,17 @@ public class MainWindow extends JFrame {
 
     private void registerDropTarget() {
         DropTargetAdapter adapter = new DropTargetAdapter() {
-            @Override
-            public void dragEnter(DropTargetDragEvent dtde) {
+            @Override public void dragEnter(DropTargetDragEvent dtde) {
                 if (isXmlDrop(dtde.getCurrentDataFlavors())) {
                     dtde.acceptDrag(DnDConstants.ACTION_COPY);
                     splitPane.setBorder(BorderFactory.createLineBorder(
                             Color.decode(App.COLOR_PURPLE), 2));
-                } else {
-                    dtde.rejectDrag();
-                }
+                } else { dtde.rejectDrag(); }
             }
-
-            @Override
-            public void dragExit(DropTargetEvent dte) {
+            @Override public void dragExit(DropTargetEvent dte) {
                 splitPane.setBorder(BorderFactory.createEmptyBorder());
             }
-
-            @Override
-            public void drop(DropTargetDropEvent dtde) {
+            @Override public void drop(DropTargetDropEvent dtde) {
                 splitPane.setBorder(BorderFactory.createEmptyBorder());
                 try {
                     dtde.acceptDrop(DnDConstants.ACTION_COPY);
@@ -440,30 +535,22 @@ public class MainWindow extends JFrame {
                             ensureTreeViewportHasTree();
                             openFile(dropped);
                         } else {
-                            JOptionPane.showMessageDialog(
-                                    MainWindow.this,
+                            JOptionPane.showMessageDialog(MainWindow.this,
                                     "Only .xml files are supported.",
-                                    "Unsupported file type",
-                                    JOptionPane.WARNING_MESSAGE
-                            );
+                                    "Unsupported file type", JOptionPane.WARNING_MESSAGE);
                         }
                     }
                     dtde.dropComplete(true);
-                } catch (Exception ex) {
-                    dtde.dropComplete(false);
-                }
+                } catch (Exception ex) { dtde.dropComplete(false); }
             }
         };
-
-        // Register on both sub-components so the full window surface is a target
-        new DropTarget(treeScrollPane,  DnDConstants.ACTION_COPY_OR_MOVE, adapter, true);
+        new DropTarget(treeScrollPane,   DnDConstants.ACTION_COPY_OR_MOVE, adapter, true);
         new DropTarget(detailScrollPane, DnDConstants.ACTION_COPY_OR_MOVE, adapter, true);
     }
 
     private boolean isXmlDrop(DataFlavor[] flavors) {
-        for (DataFlavor f : flavors) {
+        for (DataFlavor f : flavors)
             if (DataFlavor.javaFileListFlavor.equals(f)) return true;
-        }
         return false;
     }
 
@@ -474,57 +561,33 @@ public class MainWindow extends JFrame {
     private void registerKeyBindings() {
         int shortcut = Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
 
-        // Cmd/Ctrl+W or Escape — quit
-        ActionListener quit = e -> {
-            savePreferences();
-            dispose();
-            System.exit(0);
-        };
+        ActionListener quit = e -> { savePreferences(); dispose(); System.exit(0); };
         getRootPane().registerKeyboardAction(quit,
-                KeyStroke.getKeyStroke(KeyEvent.VK_W, shortcut),
-                JComponent.WHEN_IN_FOCUSED_WINDOW);
+                KeyStroke.getKeyStroke(KeyEvent.VK_W, shortcut), JComponent.WHEN_IN_FOCUSED_WINDOW);
         getRootPane().registerKeyboardAction(quit,
-                KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0),
-                JComponent.WHEN_IN_FOCUSED_WINDOW);
+                KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), JComponent.WHEN_IN_FOCUSED_WINDOW);
 
-        // Cmd/Ctrl+O — open file dialog
         getRootPane().registerKeyboardAction(e -> openFileDialog(),
-                KeyStroke.getKeyStroke(KeyEvent.VK_O, shortcut),
-                JComponent.WHEN_IN_FOCUSED_WINDOW);
+                KeyStroke.getKeyStroke(KeyEvent.VK_O, shortcut), JComponent.WHEN_IN_FOCUSED_WINDOW);
 
-        // Cmd/Ctrl+R — reload current file
         getRootPane().registerKeyboardAction(e -> {
-            if (currentFile != null) {
-                ensureTreeViewportHasTree();
-                openFile(currentFile);
-            }
-        }, KeyStroke.getKeyStroke(KeyEvent.VK_R, shortcut),
-                JComponent.WHEN_IN_FOCUSED_WINDOW);
+            if (currentFile != null) { ensureTreeViewportHasTree(); openFile(currentFile); }
+        }, KeyStroke.getKeyStroke(KeyEvent.VK_R, shortcut), JComponent.WHEN_IN_FOCUSED_WINDOW);
 
-        // Cmd/Ctrl+E — expand all nodes
         getRootPane().registerKeyboardAction(e -> expandAll(),
-                KeyStroke.getKeyStroke(KeyEvent.VK_E, shortcut),
-                JComponent.WHEN_IN_FOCUSED_WINDOW);
+                KeyStroke.getKeyStroke(KeyEvent.VK_E, shortcut), JComponent.WHEN_IN_FOCUSED_WINDOW);
 
-        // Cmd/Ctrl+Shift+E — collapse all nodes (back to root only)
         getRootPane().registerKeyboardAction(e -> collapseAll(),
                 KeyStroke.getKeyStroke(KeyEvent.VK_E, shortcut | InputEvent.SHIFT_DOWN_MASK),
                 JComponent.WHEN_IN_FOCUSED_WINDOW);
     }
 
-    /** Expands every row in the tree. */
     private void expandAll() {
-        for (int i = 0; i < xmlTree.getRowCount(); i++) {
-            xmlTree.expandRow(i);
-        }
+        for (int i = 0; i < xmlTree.getRowCount(); i++) xmlTree.expandRow(i);
     }
 
-    /** Collapses all rows except the root. */
     private void collapseAll() {
-        // Collapse from the bottom up so parent collapse doesn't re-index children
-        for (int i = xmlTree.getRowCount() - 1; i > 0; i--) {
-            xmlTree.collapseRow(i);
-        }
+        for (int i = xmlTree.getRowCount() - 1; i > 0; i--) xmlTree.collapseRow(i);
     }
 
     private void openFileDialog() {
@@ -532,17 +595,13 @@ public class MainWindow extends JFrame {
         chooser.setDialogTitle("Open XML File");
         chooser.setFileFilter(new SystemFileChooser.FileNameExtensionFilter(
                 "XML files (*.xml)", "xml"));
-        if (currentFile != null) {
-            chooser.setCurrentDirectory(currentFile.getParentFile());
-        }
+        if (currentFile != null) chooser.setCurrentDirectory(currentFile.getParentFile());
         if (chooser.showOpenDialog(this) == SystemFileChooser.APPROVE_OPTION) {
             ensureTreeViewportHasTree();
             openFile(chooser.getSelectedFile());
         }
     }
 
-    // ======================================================================= //
-    // Preferences — window size/position/split divider
     // ======================================================================= //
     // Theme switching
     // ======================================================================= //
@@ -551,39 +610,31 @@ public class MainWindow extends JFrame {
         FlatAnimatedLafChange.showSnapshot();
         try {
             UIManager.setLookAndFeel(App.lafForName(name));
-        } catch (UnsupportedLookAndFeelException ex) {
-            return;
-        }
+        } catch (UnsupportedLookAndFeelException ex) { return; }
         FlatLaf.updateUI();
         applyThemeColors();
     }
 
-    /**
-     * Re-applies colors to components with hardcoded overrides so they
-     * stay consistent after a theme switch.
-     */
     private void applyThemeColors() {
-        Color bg        = UIManager.getColor("Panel.background");
-        Color fg        = UIManager.getColor("Label.foreground");
-        Color barBg     = UIManager.getColor("ToolBar.background");
-        if (barBg == null) barBg = bg;
+        Color bg = UIManager.getColor("Panel.background");
+        Color fg = UIManager.getColor("Label.foreground");
 
         xmlTree.setBackground(bg);
         xmlTree.setForeground(fg);
         treeScrollPane.getViewport().setBackground(bg);
         treeScrollPane.setBackground(bg);
 
-        detailArea.setBackground(bg);
-        detailArea.setForeground(fg);
+        detailPane.setBackground(bg);
+        detailPane.setForeground(fg);
         detailScrollPane.getViewport().setBackground(bg);
         detailScrollPane.setBackground(bg);
 
         splitPane.setBackground(bg);
-
-        // Repaint to flush the old colors
         SwingUtilities.updateComponentTreeUI(getRootPane());
     }
 
+    // ======================================================================= //
+    // Preferences
     // ======================================================================= //
 
     private void restorePreferences() {
@@ -592,17 +643,9 @@ public class MainWindow extends JFrame {
         int w       = prefs.getInt(App.PREF_WIDTH,  DEFAULT_WIDTH);
         int h       = prefs.getInt(App.PREF_HEIGHT, DEFAULT_HEIGHT);
         int divider = prefs.getInt(App.PREF_SPLIT_DIVIDER, DEFAULT_DIVIDER);
-
         setSize(w, h);
-
-        if (x < 0 || y < 0) {
-            setLocationRelativeTo(null);
-        } else {
-            setLocation(x, y);
-            ensureOnScreen();
-        }
-
-        // Restore divider after the frame is laid out
+        if (x < 0 || y < 0) { setLocationRelativeTo(null); }
+        else { setLocation(x, y); ensureOnScreen(); }
         SwingUtilities.invokeLater(() -> splitPane.setDividerLocation(divider));
     }
 
@@ -612,14 +655,9 @@ public class MainWindow extends JFrame {
         prefs.putInt(App.PREF_WIDTH,         getWidth());
         prefs.putInt(App.PREF_HEIGHT,        getHeight());
         prefs.putInt(App.PREF_SPLIT_DIVIDER, splitPane.getDividerLocation());
-        try {
-            prefs.flush();
-        } catch (Exception ignored) {}
+        try { prefs.flush(); } catch (Exception ignored) {}
     }
 
-    /**
-     * Moves the window back onto a visible screen area if it has drifted off.
-     */
     private void ensureOnScreen() {
         GraphicsEnvironment ge = GraphicsEnvironment.getLocalGraphicsEnvironment();
         Rectangle screen = ge.getMaximumWindowBounds();

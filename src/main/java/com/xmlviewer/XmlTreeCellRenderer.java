@@ -7,13 +7,13 @@ import java.awt.*;
 import java.util.Map;
 
 /**
- * Custom tree cell renderer that styles XML nodes with Dracula colours.
+ * Custom tree cell renderer that styles XML nodes with a calm two-tone scheme.
  *
  * Node colour scheme:
- *   ELEMENT  — cyan  (#8be9fd)
- *   TEXT     — green (#50fa7b), italic
- *   COMMENT  — comment colour (#6272a4), italic
- *   CDATA    — orange (#ffb86c)
+ *   ELEMENT  — muted blue-purple (#6272a4) — structural markup recedes
+ *   TEXT     — foreground (#f8f8f2) plain  — content stands out
+ *   COMMENT  — muted blue-purple (#6272a4), italic
+ *   CDATA    — foreground (#f8f8f2) plain
  *
  * Background is always Dracula background (#282a36);
  * selected rows use Dracula selection (#44475a).
@@ -23,9 +23,7 @@ public class XmlTreeCellRenderer extends DefaultTreeCellRenderer {
     private static final Color COLOR_BG        = Color.decode(App.COLOR_BG);
     private static final Color COLOR_SELECTION = Color.decode(App.COLOR_CURRENT);
     private static final Color COLOR_CYAN      = Color.decode(App.COLOR_CYAN);
-    private static final Color COLOR_GREEN     = Color.decode(App.COLOR_GREEN);
-    private static final Color COLOR_COMMENT   = Color.decode(App.COLOR_COMMENT);
-    private static final Color COLOR_ORANGE    = Color.decode(App.COLOR_ORANGE);
+    private static final Color COLOR_MUTED     = Color.decode(App.COLOR_COMMENT);
     private static final Color COLOR_FG        = Color.decode(App.COLOR_FG);
 
     private static final Font PLAIN_FONT  = new Font(Font.MONOSPACED, Font.PLAIN,  13);
@@ -76,18 +74,18 @@ public class XmlTreeCellRenderer extends DefaultTreeCellRenderer {
                 setText(buildElementLabel(info));
             }
             case TEXT -> {
-                setFont(ITALIC_FONT);
-                setForeground(COLOR_GREEN);
+                setFont(PLAIN_FONT);
+                setForeground(COLOR_FG);
                 setText(truncate(info.textContent, TEXT_MAX_CHARS));
             }
             case COMMENT -> {
                 setFont(ITALIC_FONT);
-                setForeground(COLOR_COMMENT);
+                setForeground(COLOR_MUTED);
                 setText("<!-- " + truncate(info.textContent, TEXT_MAX_CHARS) + " -->");
             }
             case CDATA -> {
                 setFont(PLAIN_FONT);
-                setForeground(COLOR_ORANGE);
+                setForeground(COLOR_FG);
                 setText("<![CDATA[" + truncate(info.textContent, TEXT_MAX_CHARS) + "]]>");
             }
         }
